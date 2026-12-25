@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime
 import html
 import logging
 import os
@@ -15,7 +16,6 @@ from urllib.parse import quote
 from aiohttp import web
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -39,16 +39,10 @@ DATA_DIR = os.getenv("DATA_DIR", "/data" if os.path.isdir("/data") else ".")
 MAX_BYTES = 2000 * 1024 * 1024  # Telegram bot limit over MTProto
 DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
-PUBLIC_DIR = os.getenv("PUBLIC_DIR", os.path.join(DATA_DIR, "public"))
+PUBLIC_DIR = os.path.join(DATA_DIR, "public")  # lives on the mounted Volume -> survives redeploys
 REQUIRED_CHANNELS = ["@zarkov_exe3", "@Zarkov_exe"]
 
-ADMIN_IDS = {
-    int(x.strip())
-    for x in os.getenv("ADMIN_IDS", "").split(",")
-    if x.strip().isdigit()
-}
-
-MOBILEPROV, P12, PASSWORD, IPA = range(4)
+MOBILEPROV, P12, PASSWORD, IPA, THUMB = range(5)
 
 # Used only to transfer large files; updates are handled by python-telegram-bot
 mt: TelegramClient
@@ -110,7 +104,7 @@ small b{color:#c4b5fd}
   <span class="sub">دامەزراندنا ئەپی</span>
 </a>
 <a class="channel" href="https://t.me/zarkov_exe3">📢 Channel • چەنالێ مە @zarkov_exe3</a>
-<small>Open this page in <b>Safari</b> and tap Install.<br>ئەڤ لاپەڕە د Safari دا ڤەکە و Install لێبدە. • لینکێ هەتاهەتایی.</small>
+<small>Open this page in <b>Safari</b> and tap Install.<br>ئەڤ لاپەڕە د Safari دا ڤەکە و Install لێبدە. • ئەڤ لینکە هەمیشە یا چالاکە.</small>
 </main>
 </body>
 </html>"""
@@ -132,6 +126,7 @@ def extract_icon(z, app_dir, info):
             candidates = [f for f in all_files if f.startswith(app_dir) and "icon" in f.lower() and f.lower().endswith(".png")]
         if not candidates:
             return None
+        # Prefer the largest file (usually the highest resolution icon)
         best = max(candidates, key=lambda f: z.getinfo(f).file_size)
         return z.read(best)
     except Exception:
@@ -154,12 +149,13 @@ def app_info(ipa):
     }
 
 
-def publish(ipa):
-    """Move the signed IPA to the persistent web folder and return the install page URL."""
+def publish(ipa, icon_override=None):
+    """Move the signed IPA to the web folder and return the install page URL."""
     meta = app_info(ipa)
+    icon_bytes = icon_override or meta.pop("icon_bytes", None)
     token = secrets.token_urlsafe(16)
     folder = os.path.join(PUBLIC_DIR, token)
-    os.makedirs(folder, exist_ok=True)
+    os.makedirs(folder)
     shutil.move(ipa, os.path.join(folder, "app.ipa"))
     base = f"https://{DOMAIN}/f/{token}"
     manifest = {"items": [{
@@ -170,8 +166,8 @@ def publish(ipa):
         plistlib.dump(manifest, f)
     link = "itms-services://?action=download-manifest&url=" + quote(f"{base}/manifest.plist", safe="")
     title = str(meta["title"])
-    if meta.get("icon_bytes"):
-        b64 = base64.b64encode(meta["icon_bytes"]).decode()
+    if icon_bytes:
+        b64 = base64.b64encode(icon_bytes).decode()
         icon_html = f'<img src="data:image/png;base64,{b64}" alt="">'
     else:
         icon_html = html.escape(title[:1].upper() or "Z")
@@ -181,25 +177,11 @@ def publish(ipa):
             .replace("__LINK__", link))
     with open(os.path.join(folder, "index.html"), "w", encoding="utf-8") as f:
         f.write(page)
-    return f"{base}/index.html"
+    return f"{base}/index.html", meta["title"], meta["bundle-version"]  # permanent: no auto-delete
 
 
 def has_cert(context) -> bool:
     return all(k in context.user_data for k in ("prov_id", "p12_id", "password"))
-
-
-def register_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    chat = update.effective_chat
-    if not user or not chat or chat.type != "private":
-        return
-    users = context.bot_data.setdefault("users", set())
-    users.add(user.id)
-
-
-def is_admin(update: Update) -> bool:
-    user = update.effective_user
-    return bool(user and user.id in ADMIN_IDS)
 
 
 async def is_subscribed(user_id, context) -> bool:
@@ -218,6 +200,31 @@ CHANNEL_URL = "https://t.me/zarkov_exe3"
 SITE_URL = "https://zarkov569.github.io"
 
 
+def lang(context) -> str:
+    return context.user_data.get("lang", "ku")
+
+
+def bi(ku: str, en: str) -> str:
+    """A label shown in both languages at once, Kurdish first."""
+    return f"{ku} | {en}"
+
+
+def msg(context, ku: str, en: str) -> str:
+    """A message body in the user's currently chosen language."""
+    return en if lang(context) == "en" else ku
+
+
+def add_history(context, title: str, version: str):
+    hist = context.user_data.setdefault("history", [])
+    hist.insert(0, {
+        "title": title,
+        "version": version,
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    })
+    del hist[10:]
+
+
+
 def join_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("جۆین @zarkov_exe3", url="https://t.me/zarkov_exe3")],
@@ -226,21 +233,31 @@ def join_keyboard():
     ])
 
 
-def menu_keyboard(user_id: int | None = None):
-    rows = [
-        [InlineKeyboardButton("✍️ ئیمزاکرنا فایلی", callback_data="do_sign")],
-        [InlineKeyboardButton("🔄 گۆڕینا سێرتیفیکەتی", callback_data="newcert")],
-        [InlineKeyboardButton("📢 چەنالێ مە", url=CHANNEL_URL)],
-        [InlineKeyboardButton("🌐 سایتێ فایلان", url=SITE_URL)],
-    ]
-    if user_id is not None and user_id in ADMIN_IDS:
-        rows.append([InlineKeyboardButton("📣 Broadcast", callback_data="admin_broadcast_help")])
-    return InlineKeyboardMarkup(rows)
+def menu_keyboard(context):
+    l = lang(context)
+    lang_label = bi("🌐 زمان: کوردی", "🌐 Language: English") if l == "ku" else bi("🌐 Zimanê: Kurdî", "🌐 Language: English")
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(bi("✍️ ئیمزاکرنا فایلی", "✍️ Sign a file"), callback_data="do_sign")],
+        [InlineKeyboardButton(bi("🖼️ گۆڕینا وێنۆچکەی", "🖼️ Change thumbnail"), callback_data="thumbnail")],
+        [
+            InlineKeyboardButton(lang_label, callback_data="lang"),
+            InlineKeyboardButton(bi("🕑 مێژوو", "🕑 History"), callback_data="history"),
+        ],
+        [
+            InlineKeyboardButton(bi("❓ یارمەتی", "❓ Help"), callback_data="help"),
+            InlineKeyboardButton(bi("🔄 گۆڕینا سێرتیفیکەتی", "🔄 New cert"), callback_data="newcert"),
+        ],
+        [InlineKeyboardButton(bi("📢 چەنالێ مە", "📢 Our channel"), url=CHANNEL_URL)],
+        [InlineKeyboardButton(bi("🌐 سایتێ فایلان", "🌐 Files site"), url=SITE_URL)],
+    ])
 
 
 async def send_menu(chat, context) -> int:
     if has_cert(context):
-        await chat.send_message("✅ سێرتیفیکەتێ تە هەلگرتییە.", reply_markup=menu_keyboard(chat.id))
+        await chat.send_message(
+        msg(context, "✅ سێرتیفیکەتێ تە هەلگرتییە.", "✅ Your certificate is saved."),
+        reply_markup=menu_keyboard(context),
+    )
         return IPA
     await chat.send_message(
         "👋 خێر بێی! هەنگاڤا 1/4: فایلێ .mobileprovision فرێکە.",
@@ -253,7 +270,6 @@ async def send_menu(chat, context) -> int:
 
 
 async def next_step(update, context) -> int:
-    register_user(update, context)
     chat = update.effective_chat
     if not await is_subscribed(update.effective_user.id, context):
         await chat.send_message("دڤێت ئێکەمجار جۆینی هەردوو چەنالان ببی:", reply_markup=join_keyboard())
@@ -263,77 +279,6 @@ async def next_step(update, context) -> int:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return await next_step(update, context)
-
-
-async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    register_user(update, context)
-    if not is_admin(update):
-        await update.message.reply_text("⛔ ئەڤ فەرمانە بتنێ بۆ ئەدمینی یە.")
-        return
-    users = context.bot_data.get("users", set())
-    await update.message.reply_text(f"📊 کۆی بەکارهێنەرێن تۆمارکری: <b>{len(users)}</b>", parse_mode="HTML")
-
-
-async def admin_broadcast_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await q.answer()
-    if not is_admin(update):
-        await q.edit_message_text("⛔ بتنێ بۆ ئەدمینی یە.")
-        return
-    users_count = len(context.bot_data.get("users", set()))
-    await q.message.reply_text(
-        f"📣 بەکارهێنەر: <b>{users_count}</b>\n"
-        "بۆ ناردنێ:\n"
-        "• <code>/broadcast نامەیا تە</code>\n"
-        "• یان Reply ل سەر وێنە/فایل و <code>/broadcast</code>",
-        parse_mode="HTML",
-    )
-
-
-async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    register_user(update, context)
-    msg = update.message
-    if not is_admin(update):
-        await msg.reply_text("⛔ ئەڤ فەرمانە بتنێ بۆ ئەدمینی یە.")
-        return
-
-    users = list(context.bot_data.get("users", set()))
-    if not users:
-        await msg.reply_text("📭 هیچ بەکارهێنەرەک د لیستەیێ دا نینە.")
-        return
-
-    reply = msg.reply_to_message
-    text = " ".join(context.args).strip() if context.args else ""
-
-    if not reply and not text:
-        await msg.reply_text(
-            "⚠️ شێوازێ بکارئینانێ:\n"
-            "• <code>/broadcast نامەیا تە</code>\n"
-            "• یان Reply ل سەر وێنە/فایل/نامەیەکێ بکە و بنڤیسە <code>/broadcast</code>",
-            parse_mode="HTML",
-        )
-        return
-
-    status = await msg.reply_text(f"📣 دەستپێکر بۆ {len(users)} بەکارهێنەران...")
-    sent, failed = 0, 0
-
-    for uid in users:
-        try:
-            if reply:
-                await reply.copy(chat_id=uid, caption=text or reply.caption)
-            else:
-                await context.bot.send_message(chat_id=uid, text=text)
-            sent += 1
-            await asyncio.sleep(0.05)
-        except TelegramError:
-            failed += 1
-
-    await status.edit_text(
-        f"✅ Broadcast تەمام بوو:\n"
-        f"• گەهشت: <b>{sent}</b>\n"
-        f"• نەگەهشت (Block/Inactive): <b>{failed}</b>",
-        parse_mode="HTML",
-    )
 
 
 async def check_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -357,8 +302,81 @@ async def do_sign_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     return IPA
 
 
+async def thumbnail_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        msg(context,
+            "🖼️ وێنەیەکێ بنێرە (وەک وێنە، نە وەک فایل) بۆ وێنۆچکەیا ئەپان یا داهاتی.\nبۆ هەلوەشاندنێ: /cancel",
+            "🖼️ Send a picture (as a photo, not a file) to use as the thumbnail for future apps.\nTo cancel: /cancel"),
+    )
+    return THUMB
+
+
+async def receive_thumbnail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    photo = update.message.photo
+    if not photo:
+        await update.message.reply_text(
+            msg(context, "❌ تکایە وێنەیەکێ بنێرە.", "❌ Please send a picture.")
+        )
+        return THUMB
+    context.user_data["custom_icon_id"] = photo[-1].file_id
+    await context.application.update_persistence()
+    await update.message.reply_text(
+        msg(context, "✅ وێنۆچکە هاتە گوهۆڕین.", "✅ Thumbnail updated."),
+        reply_markup=menu_keyboard(context),
+    )
+    return IPA
+
+
+async def lang_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    context.user_data["lang"] = "en" if lang(context) == "ku" else "ku"
+    await context.application.update_persistence()
+    await query.edit_message_text(
+        msg(context, "✅ زمان هاتە گوهۆڕین.", "✅ Language changed."),
+        reply_markup=menu_keyboard(context),
+    )
+    return IPA if has_cert(context) else MOBILEPROV
+
+
+async def history_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    hist = context.user_data.get("history", [])
+    if not hist:
+        text = msg(context, "🕑 هێشتا تشتەک نەهاتییە ئیمزاکرن.", "🕑 Nothing signed yet.")
+    else:
+        lines = [f"• {h['title']} (v{h['version']}) — {h['time']}" for h in hist]
+        text = msg(context, "🕑 مێژووی ئیمزاکرنان:\n", "🕑 Signing history:\n") + "\n".join(lines)
+    await query.edit_message_text(text, reply_markup=menu_keyboard(context))
+    return IPA if has_cert(context) else MOBILEPROV
+
+
+async def help_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    text = msg(
+        context,
+        "❓ یارمەتی\n\n"
+        "1️⃣ فایلێ .mobileprovision و .p12 و پاسۆردێ وان فرێکە (تنێ یەک جار).\n"
+        "2️⃣ پاشان فایلێ .ipa یان لینکێ وی فرێکە.\n"
+        "3️⃣ دوگمەیا Install بکاربینە بۆ دانانا ئەپی.\n\n"
+        "🖼️ Change thumbnail: وێنۆچکەیا لاپەڕێ دامەزراندنێ بگوهۆڕە.\n"
+        "🔄 گۆڕینا سێرتیفیکەتی: سێرتیفیکەتا بەرێ ژێببە و یا نوی دانە.",
+        "❓ Help\n\n"
+        "1️⃣ Send your .mobileprovision, .p12 and its password (only once).\n"
+        "2️⃣ Then send the .ipa file or a direct link to it.\n"
+        "3️⃣ Use the Install button to install the app.\n\n"
+        "🖼️ Change thumbnail: change the install page's icon.\n"
+        "🔄 New cert: remove the saved certificate and add a new one.",
+    )
+    await query.edit_message_text(text, reply_markup=menu_keyboard(context))
+    return IPA if has_cert(context) else MOBILEPROV
+
+
 async def receive_prov(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    register_user(update, context)
     doc = update.message.document
     if not (doc.file_name or "").lower().endswith(".mobileprovision"):
         await update.message.reply_text("❌ تەنێ فایلێ .mobileprovision فرێکە.")
@@ -369,7 +387,6 @@ async def receive_prov(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
 
 async def receive_p12(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    register_user(update, context)
     doc = update.message.document
     if not (doc.file_name or "").lower().endswith(".p12"):
         await update.message.reply_text("❌ تەنێ فایلێ .p12 فرێکە.")
@@ -380,7 +397,6 @@ async def receive_p12(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
 
 
 async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    register_user(update, context)
     context.user_data["password"] = update.message.text.strip()
     try:
         await update.message.delete()
@@ -403,7 +419,6 @@ def download_url(url, path):
 
 
 async def sign_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    register_user(update, context)
     msg = update.message
     if not await is_subscribed(update.effective_user.id, context):
         await msg.reply_text("دڤێت د هەردوو چەنالان دا مابی:", reply_markup=join_keyboard())
@@ -468,9 +483,23 @@ async def sign_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
             await status.edit_text("❌ فایلێ ئیمزاکری ژ 2GB مەزنترە.")
             return IPA
 
-        page_url = publish(ipa_out)
+        custom_icon = None
+        custom_icon_id = context.user_data.get("custom_icon_id")
+        if custom_icon_id:
+            try:
+                icon_path = os.path.join(tmp, "thumb.jpg")
+                tfile = await context.bot.get_file(custom_icon_id)
+                await tfile.download_to_drive(icon_path)
+                with open(icon_path, "rb") as fh:
+                    custom_icon = fh.read()
+            except Exception:
+                logging.warning("Could not fetch custom thumbnail", exc_info=True)
+
+        page_url, app_title, app_version = publish(ipa_out, icon_override=custom_icon)
+        add_history(context, app_title, app_version)
+        await context.application.update_persistence()
         await status.edit_text(
-            "✅ ئیمزا بوو. دوگمەیێ داگرە و ل Safari ڤەکە (لینکێ هەتاهەتایی).",
+            "✅ ئیمزا بوو. دوگمەیێ داگرە و ل Safari ڤەکە. ئەڤ لینکە هەمیشە دمینیت.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("📲 Install", url=page_url)],
                 [InlineKeyboardButton("✍️ ئیمزاکرنا فایلەکێ دی", callback_data="do_sign")],
@@ -519,10 +548,6 @@ def main():
         .post_shutdown(post_shutdown)
         .build()
     )
-    app.add_handler(CommandHandler("broadcast", broadcast))
-    app.add_handler(CommandHandler("stats", stats))
-    app.add_handler(CallbackQueryHandler(admin_broadcast_help, pattern="^admin_broadcast_help$"))
-
     text = filters.TEXT & ~filters.COMMAND
     link = filters.Regex(r"^https?://\S+$")
     app.add_handler(ConversationHandler(
@@ -532,13 +557,28 @@ def main():
             CallbackQueryHandler(check_join, pattern="^check_join$"),
             CallbackQueryHandler(new_cert, pattern="^newcert$"),
             CallbackQueryHandler(do_sign_button, pattern="^do_sign$"),
+            CallbackQueryHandler(thumbnail_button, pattern="^thumbnail$"),
+            CallbackQueryHandler(lang_button, pattern="^lang$"),
+            CallbackQueryHandler(history_button, pattern="^history$"),
+            CallbackQueryHandler(help_button, pattern="^help$"),
             MessageHandler(filters.Document.FileExtension("ipa") | link, sign_ipa, block=False),
         ],
         states={
             MOBILEPROV: [MessageHandler(filters.Document.ALL, receive_prov)],
             P12: [MessageHandler(filters.Document.ALL, receive_p12)],
             PASSWORD: [MessageHandler(text, receive_password)],
-            IPA: [MessageHandler(filters.Document.ALL | text, sign_ipa, block=False)],
+            IPA: [
+                MessageHandler(filters.Document.ALL | text, sign_ipa, block=False),
+                CallbackQueryHandler(thumbnail_button, pattern="^thumbnail$"),
+                CallbackQueryHandler(lang_button, pattern="^lang$"),
+                CallbackQueryHandler(history_button, pattern="^history$"),
+                CallbackQueryHandler(help_button, pattern="^help$"),
+                CallbackQueryHandler(new_cert, pattern="^newcert$"),
+            ],
+            THUMB: [
+                MessageHandler(filters.PHOTO, receive_thumbnail),
+                MessageHandler(filters.Document.ALL, receive_thumbnail),
+            ],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         allow_reentry=True,
