@@ -15,7 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN git clone --depth 1 https://github.com/zhlynn/zsign.git /tmp/zsign \
     && cd /tmp/zsign \
-    && g++ -O3 -std=c++11 *.cpp common/*.cpp -lcrypto -lz -lpthread -o /usr/local/bin/zsign \
+    && (cmake . && make -j"$(nproc)" || g++ -O3 -std=c++11 $(find . -name '*.cpp') -I. -Isrc -Icommon -lcrypto -lz -lpthread -o /usr/local/bin/zsign) \
+    && if [ -f /tmp/zsign/zsign ]; then cp /tmp/zsign/zsign /usr/local/bin/zsign; fi \
+    && if [ -f /tmp/zsign/bin/zsign ]; then cp /tmp/zsign/bin/zsign /usr/local/bin/zsign; fi \
     && chmod +x /usr/local/bin/zsign \
     && rm -rf /tmp/zsign
 
