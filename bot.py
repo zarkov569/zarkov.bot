@@ -39,8 +39,7 @@ DATA_DIR = os.getenv("DATA_DIR", "/data" if os.path.isdir("/data") else ".")
 MAX_BYTES = 2000 * 1024 * 1024  # Telegram bot limit over MTProto
 DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
-PUBLIC_DIR = os.path.join(tempfile.gettempdir(), "public")
-LINK_TTL = 3600  # seconds
+PUBLIC_DIR = os.getenv("PUBLIC_DIR", os.path.join(DATA_DIR, "public"))
 REQUIRED_CHANNELS = ["@zarkov_exe3", "@Zarkov_exe"]
 
 ADMIN_IDS = {
@@ -111,7 +110,7 @@ small b{color:#c4b5fd}
   <span class="sub">دامەزراندنا ئەپی</span>
 </a>
 <a class="channel" href="https://t.me/zarkov_exe3">📢 Channel • چەنالێ مە @zarkov_exe3</a>
-<small>Open this page in <b>Safari</b> and tap Install.<br>ئەڤ لاپەڕە د Safari دا ڤەکە و Install لێبدە. • لینک بۆ 1 دەمژمێر کار دکەت.</small>
+<small>Open this page in <b>Safari</b> and tap Install.<br>ئەڤ لاپەڕە د Safari دا ڤەکە و Install لێبدە. • لینکێ هەتاهەتایی.</small>
 </main>
 </body>
 </html>"""
@@ -133,7 +132,6 @@ def extract_icon(z, app_dir, info):
             candidates = [f for f in all_files if f.startswith(app_dir) and "icon" in f.lower() and f.lower().endswith(".png")]
         if not candidates:
             return None
-        # Prefer the largest file (usually the highest resolution icon)
         best = max(candidates, key=lambda f: z.getinfo(f).file_size)
         return z.read(best)
     except Exception:
@@ -157,11 +155,11 @@ def app_info(ipa):
 
 
 def publish(ipa):
-    """Move the signed IPA to the web folder and return the install page URL."""
+    """Move the signed IPA to the persistent web folder and return the install page URL."""
     meta = app_info(ipa)
     token = secrets.token_urlsafe(16)
     folder = os.path.join(PUBLIC_DIR, token)
-    os.makedirs(folder)
+    os.makedirs(folder, exist_ok=True)
     shutil.move(ipa, os.path.join(folder, "app.ipa"))
     base = f"https://{DOMAIN}/f/{token}"
     manifest = {"items": [{
@@ -183,7 +181,6 @@ def publish(ipa):
             .replace("__LINK__", link))
     with open(os.path.join(folder, "index.html"), "w", encoding="utf-8") as f:
         f.write(page)
-    asyncio.get_running_loop().call_later(LINK_TTL, shutil.rmtree, folder, True)
     return f"{base}/index.html"
 
 
@@ -229,18 +226,21 @@ def join_keyboard():
     ])
 
 
-def menu_keyboard():
-    return InlineKeyboardMarkup([
+def menu_keyboard(user_id: int | None = None):
+    rows = [
         [InlineKeyboardButton("✍️ ئیمزاکرنا فایلی", callback_data="do_sign")],
         [InlineKeyboardButton("🔄 گۆڕینا سێرتیفیکەتی", callback_data="newcert")],
         [InlineKeyboardButton("📢 چەنالێ مە", url=CHANNEL_URL)],
         [InlineKeyboardButton("🌐 سایتێ فایلان", url=SITE_URL)],
-    ])
+    ]
+    if user_id is not None and user_id in ADMIN_IDS:
+        rows.append([InlineKeyboardButton("📣 Broadcast", callback_data="admin_broadcast_help")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def send_menu(chat, context) -> int:
     if has_cert(context):
-        await chat.send_message("✅ سێرتیفیکەتێ تە هەلگرتییە.", reply_markup=menu_keyboard())
+        await chat.send_message("✅ سێرتیفیکەتێ تە هەلگرتییە.", reply_markup=menu_keyboard(chat.id))
         return IPA
     await chat.send_message(
         "👋 خێر بێی! هەنگاڤا 1/4: فایلێ .mobileprovision فرێکە.",
@@ -272,6 +272,22 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     users = context.bot_data.get("users", set())
     await update.message.reply_text(f"📊 کۆی بەکارهێنەرێن تۆمارکری: <b>{len(users)}</b>", parse_mode="HTML")
+
+
+async def admin_broadcast_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(update):
+        await q.edit_message_text("⛔ بتنێ بۆ ئەدمینی یە.")
+        return
+    users_count = len(context.bot_data.get("users", set()))
+    await q.message.reply_text(
+        f"📣 بەکارهێنەر: <b>{users_count}</b>\n"
+        "بۆ ناردنێ:\n"
+        "• <code>/broadcast نامەیا تە</code>\n"
+        "• یان Reply ل سەر وێنە/فایل و <code>/broadcast</code>",
+        parse_mode="HTML",
+    )
 
 
 async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -454,7 +470,7 @@ async def sign_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
         page_url = publish(ipa_out)
         await status.edit_text(
-            "✅ ئیمزا بوو. دوگمەیێ داگرە و ل Safari ڤەکە (بۆ 1 دەمژمێر کار دکەت).",
+            "✅ ئیمزا بوو. دوگمەیێ داگرە و ل Safari ڤەکە (لینکێ هەتاهەتایی).",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("📲 Install", url=page_url)],
                 [InlineKeyboardButton("✍️ ئیمزاکرنا فایلەکێ دی", callback_data="do_sign")],
@@ -505,6 +521,7 @@ def main():
     )
     app.add_handler(CommandHandler("broadcast", broadcast))
     app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CallbackQueryHandler(admin_broadcast_help, pattern="^admin_broadcast_help$"))
 
     text = filters.TEXT & ~filters.COMMAND
     link = filters.Regex(r"^https?://\S+$")
