@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import html
 import logging
 import os
@@ -53,47 +54,98 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Zarkov • __TITLE__</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;600;800&family=Noto+Kufi+Arabic:wght@400;600;800&display=swap" rel="stylesheet">
 <style>
+:root{color-scheme:dark}
 *{box-sizing:border-box;margin:0;padding:0}
-body{min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;
-font-family:-apple-system,system-ui,sans-serif;color:#fff;
-background:radial-gradient(circle at 15% 15%,#7c3aed 0,transparent 45%),
-radial-gradient(circle at 85% 85%,#0ea5e9 0,transparent 45%),#0b0b1a}
-.card{width:100%;max-width:380px;text-align:center;padding:36px 26px;border-radius:28px;
-background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);
--webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);box-shadow:0 24px 60px rgba(0,0,0,.45)}
-.icon{width:96px;height:96px;margin:0 auto 18px;border-radius:24px;display:flex;align-items:center;
-justify-content:center;font-size:48px;font-weight:800;background:linear-gradient(135deg,#8b5cf6,#06b6d4)}
-h1{font-size:24px;overflow-wrap:anywhere}
-p{opacity:.7;margin:8px 0 26px}
-a{display:block;padding:15px;margin-top:12px;border-radius:16px;text-decoration:none;color:#fff;font-size:18px;font-weight:700}
-.install{background:linear-gradient(90deg,#8b5cf6,#06b6d4)}
-.channel{background:rgba(255,255,255,.12)}
-small{display:block;margin-top:20px;opacity:.55;line-height:1.7}
+html,body{height:100%}
+body{min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:28px;
+font-family:'Noto Kufi Arabic','Rubik',-apple-system,system-ui,sans-serif;color:#fff;
+padding-top:calc(28px + env(safe-area-inset-top,0px));
+padding-bottom:calc(28px + env(safe-area-inset-bottom,0px));
+background:
+  radial-gradient(circle at 12% 10%,#7c3aed 0,transparent 42%),
+  radial-gradient(circle at 90% 15%,#06b6d4 0,transparent 40%),
+  radial-gradient(circle at 50% 100%,#1e1b4b 0,transparent 55%),
+  #07060f}
+.card{width:100%;max-width:400px;text-align:center;padding:38px 28px 32px;border-radius:30px;
+background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.16);
+-webkit-backdrop-filter:blur(24px);backdrop-filter:blur(24px);
+box-shadow:0 30px 70px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.08)}
+.icon{width:112px;height:112px;margin:0 auto 20px;border-radius:28px;overflow:hidden;
+display:flex;align-items:center;justify-content:center;font-size:52px;font-weight:800;
+background:linear-gradient(135deg,#8b5cf6,#06b6d4);
+box-shadow:0 14px 34px rgba(124,58,237,.45)}
+.icon img{width:100%;height:100%;object-fit:cover;display:block}
+h1{font-size:25px;font-weight:800;overflow-wrap:anywhere}
+.ver{opacity:.6;margin:6px 0 2px;font-size:14px}
+.badge{display:inline-block;margin:14px 0 26px;padding:6px 16px;border-radius:999px;font-size:12px;
+letter-spacing:.06em;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);color:#b9f5c9}
+a{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+padding:20px 18px;margin-top:14px;border-radius:20px;text-decoration:none;color:#fff}
+.install{background:linear-gradient(90deg,#8b5cf6,#6366f1,#06b6d4);
+box-shadow:0 16px 36px rgba(99,102,241,.45);font-size:21px;font-weight:800}
+.install .sub{font-size:13px;font-weight:400;opacity:.85}
+.channel{background:rgba(255,255,255,.1);font-size:16px;font-weight:600;flex-direction:row;gap:8px}
+small{display:block;margin-top:22px;opacity:.55;line-height:1.8;font-size:13px}
+small b{color:#c4b5fd}
 </style>
 </head>
 <body>
 <main class="card">
-<div class="icon">Z</div>
+<div class="icon">__ICON__</div>
 <h1>__TITLE__</h1>
-<p>وەشان __VERSION__</p>
-<a class="install" href="__LINK__">📲 دامەزراندن</a>
-<a class="channel" href="https://t.me/zarkov_exe3">📢 چەنالێ مە @zarkov_exe3</a>
-<small>لاپەڕێ د Safari دا ڤەکە. ئەڤ لینکە بۆ 1 دەمژمێر کار دکەت.</small>
+<div class="ver">Version __VERSION__ • وەشان __VERSION__</div>
+<span class="badge">✅ Signed &amp; Ready • ئیمزاکری و ئامادەیە</span>
+<a class="install" href="__LINK__">
+  <span>📲 Install Now</span>
+  <span class="sub">دامەزراندنا ئەپی</span>
+</a>
+<a class="channel" href="https://t.me/zarkov_exe3">📢 Channel • چەنالێ مە @zarkov_exe3</a>
+<small>Open this page in <b>Safari</b> and tap Install.<br>ئەڤ لاپەڕە د Safari دا ڤەکە و Install لێبدە. • لینک بۆ 1 دەمژمێر کار دکەت.</small>
 </main>
 </body>
 </html>"""
 
 
+def extract_icon(z, app_dir, info):
+    """Best-effort extraction of the app's icon PNG bytes from the IPA, or None."""
+    try:
+        icons_dict = info.get("CFBundleIcons") or {}
+        primary = (icons_dict.get("CFBundlePrimaryIcon") or {})
+        names = primary.get("CFBundleIconFiles") or info.get("CFBundleIconFiles") or []
+        names = list(names) + ["AppIcon60x60", "AppIcon", "Icon"]
+        all_files = z.namelist()
+        candidates = []
+        for n in names:
+            base = n.rsplit(".", 1)[0]
+            candidates += [f for f in all_files if f.startswith(app_dir + base) and f.lower().endswith(".png")]
+        if not candidates:
+            candidates = [f for f in all_files if f.startswith(app_dir) and "icon" in f.lower() and f.lower().endswith(".png")]
+        if not candidates:
+            return None
+        # Prefer the largest file (usually the highest resolution icon)
+        best = max(candidates, key=lambda f: z.getinfo(f).file_size)
+        return z.read(best)
+    except Exception:
+        logging.warning("Icon extraction failed", exc_info=True)
+        return None
+
+
 def app_info(ipa):
     with zipfile.ZipFile(ipa) as z:
         entry = next(n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+        app_dir = entry.rsplit("/", 1)[0] + "/"
         info = plistlib.loads(z.read(entry))
+        icon_bytes = extract_icon(z, app_dir, info)
     return {
         "bundle-identifier": info["CFBundleIdentifier"],
         "bundle-version": str(info.get("CFBundleShortVersionString", "1.0")),
         "kind": "software",
         "title": info.get("CFBundleDisplayName") or info.get("CFBundleName") or "App",
+        "icon_bytes": icon_bytes,
     }
 
 
@@ -112,8 +164,15 @@ def publish(ipa):
     with open(os.path.join(folder, "manifest.plist"), "wb") as f:
         plistlib.dump(manifest, f)
     link = "itms-services://?action=download-manifest&url=" + quote(f"{base}/manifest.plist", safe="")
-    page = (PAGE.replace("__TITLE__", html.escape(str(meta["title"])))
+    title = str(meta["title"])
+    if meta.get("icon_bytes"):
+        b64 = base64.b64encode(meta["icon_bytes"]).decode()
+        icon_html = f'<img src="data:image/png;base64,{b64}" alt="">'
+    else:
+        icon_html = html.escape(title[:1].upper() or "Z")
+    page = (PAGE.replace("__TITLE__", html.escape(title))
             .replace("__VERSION__", html.escape(meta["bundle-version"]))
+            .replace("__ICON__", icon_html)
             .replace("__LINK__", link))
     with open(os.path.join(folder, "index.html"), "w", encoding="utf-8") as f:
         f.write(page)
