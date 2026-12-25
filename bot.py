@@ -1,52 +1,58 @@
+import asyncio
+import logging
 import os
 import re
 import shutil
-import subprocess
 import tempfile
-import logging
 import urllib.request
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
-    CommandHandler,
     CallbackQueryHandler,
-    MessageHandler,
-    ConversationHandler,
+    CommandHandler,
     ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    PicklePersistence,
     filters,
 )
+from telethon import TelegramClient
+from telethon.sessions import MemorySession
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-BASE_URL = os.getenv("BOT_API_URL", "").strip()
-BASE_FILE_URL = os.getenv("BOT_API_FILE_URL", "").strip()
-MAX_SEND_BYTES = int(os.getenv("MAX_SEND_MB", "50")) * 1024 * 1024
-TELEGRAM_MAX_DOWNLOAD = 20 * 1024 * 1024
+API_ID = os.getenv("API_ID", "").strip()
+API_HASH = os.getenv("API_HASH", "").strip()
+DATA_DIR = os.getenv("DATA_DIR", "/data" if os.path.isdir("/data") else ".")
+MAX_BYTES = 2000 * 1024 * 1024  # Telegram bot limit over MTProto
 REQUIRED_CHANNELS = ["@zarkov_exe3", "@Zarkov_exe"]
 
 MOBILEPROV, P12, PASSWORD, IPA = range(4)
 
+# Used only to transfer large files; updates are handled by python-telegram-bot
+mt: TelegramClient
 
-def is_valid_url(text: str) -> bool:
-    return bool(re.match(r"^https?://\S+$", (text or "").strip()))
+
+def has_cert(context) -> bool:
+    return all(k in context.user_data for k in ("prov_id", "p12_id", "password"))
 
 
-async def is_subscribed(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+async def is_subscribed(user_id, context) -> bool:
     for ch in REQUIRED_CHANNELS:
         try:
-            member = await context.bot.get_chat_member(chat_id=ch, user_id=user_id)
+            member = await context.bot.get_chat_member(ch, user_id)
             if member.status in ("left", "kicked"):
                 return False
         except Exception:
+            logging.exception("Membership check failed: %s", ch)
             return False
     return True
 
 
-def join_keyboard() -> InlineKeyboardMarkup:
+def join_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("جۆین @zarkov_exe3", url="https://t.me/zarkov_exe3")],
         [InlineKeyboardButton("جۆین @Zarkov_exe", url="https://t.me/Zarkov_exe")],
@@ -54,247 +60,199 @@ def join_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+async def next_step(update, context) -> int:
+    chat = update.effective_chat
+    if not await is_subscribed(update.effective_user.id, context):
+        await chat.send_message("دڤێت ئێکەمجار جۆینی هەردوو چەنالان ببی:", reply_markup=join_keyboard())
+        return ConversationHandler.END
+    if has_cert(context):
+        await chat.send_message(
+            "✅ سێرتیفیکەتێ تە هەلگرتییە. فایلێ .ipa یان لینکێ وی فرێکە.\n"
+            "بۆ گوهۆڕینا سێرتیفیکەتی: /newcert"
+        )
+        return IPA
+    await chat.send_message("هەنگاڤا 1/4: فایلێ .mobileprovision فرێکە.")
+    return MOBILEPROV
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    user = update.effective_user
+    return await next_step(update, context)
+
+
+async def check_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    return await next_step(update, context)
+
+
+async def new_cert(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
-
-    if not await is_subscribed(user.id, context):
-        await update.message.reply_text(
-            "بۆ بکارئینانا بوتی، دڤێت ئێکەمجار جۆینی هەردوو چەنالان ببی:",
-            reply_markup=join_keyboard(),
-        )
-        return ConversationHandler.END
-
-    await update.message.reply_text(
-        "هەنگاڤا 1/4: تکایە فایلێ **.mobileprovision** فرێکە.",
-        parse_mode="Markdown",
-    )
-    return MOBILEPROV
+    return await next_step(update, context)
 
 
-async def check_join_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    user_id = query.from_user.id
-
-    if not await is_subscribed(user_id, context):
-        await query.edit_message_text(
-            "هێشتا جۆینی هەردوو چەنالان نەبوویە! جۆین ببە و دووبارە پشکنینێ بکە:",
-            reply_markup=join_keyboard(),
-        )
-        return ConversationHandler.END
-
-    await query.edit_message_text(
-        "سوپاس! هەنگاڤا 1/4: تکایە فایلێ **.mobileprovision** فرێکە.",
-        parse_mode="Markdown",
-    )
-    return MOBILEPROV
-
-
-async def receive_mobileprov(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def receive_prov(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     doc = update.message.document
-    if not doc or not doc.file_name.lower().endswith(".mobileprovision"):
-        await update.message.reply_text("❌ تکایە تەنێ فایلەکێ **.mobileprovision** فرێکە.", parse_mode="Markdown")
+    if not (doc.file_name or "").lower().endswith(".mobileprovision"):
+        await update.message.reply_text("❌ تەنێ فایلێ .mobileprovision فرێکە.")
         return MOBILEPROV
-
-    context.user_data["mobileprov_id"] = doc.file_id
-    await update.message.reply_text(
-        "✅ هەنگاڤا 2/4: نوکە فایلێ **.p12** فرێکە.",
-        parse_mode="Markdown",
-    )
+    context.user_data["prov_id"] = doc.file_id
+    await update.message.reply_text("هەنگاڤا 2/4: فایلێ .p12 فرێکە.")
     return P12
 
 
 async def receive_p12(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     doc = update.message.document
-    if not doc or not doc.file_name.lower().endswith(".p12"):
-        await update.message.reply_text("❌ تکایە تەنێ فایلەکێ **.p12** فرێکە.", parse_mode="Markdown")
+    if not (doc.file_name or "").lower().endswith(".p12"):
+        await update.message.reply_text("❌ تەنێ فایلێ .p12 فرێکە.")
         return P12
-
     context.user_data["p12_id"] = doc.file_id
-    await update.message.reply_text(
-        "✅ هەنگاڤا 3/4: نوکە **پاسۆردێ** فایلێ `.p12` بنڤیسە.",
-        parse_mode="Markdown",
-    )
+    await update.message.reply_text("هەنگاڤا 3/4: پاسۆردێ .p12 بنڤیسە.")
     return PASSWORD
 
 
 async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    password = (update.message.text or "").strip()
-    if not password:
-        await update.message.reply_text("❌ پاسۆرد نەهاتە وەرگرتن، دووبارە بنڤیسە.")
-        return PASSWORD
-
-    context.user_data["password"] = password
-    await update.message.reply_text(
-        "✅ هەنگاڤا 4/4: نوکە فایلێ **.ipa** فرێکە (تا 20MB)، یان بۆ فایلێن گران **لینکێ ڕاستەوخۆ** یێ `.ipa` بنڤیسە.",
-        parse_mode="Markdown",
-    )
+    context.user_data["password"] = update.message.text.strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        logging.warning("Could not delete password message")
+    await context.application.update_persistence()
+    await update.effective_chat.send_message("✅ سێرتیفیکەت هاتە هەلگرتن. نوکە .ipa یان لینکێ وی فرێکە.")
     return IPA
 
 
-def download_url_to_file(url: str, dest_path: str) -> None:
+def download_url(url, path):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=300) as resp, open(dest_path, "wb") as out:
-        while True:
-            chunk = resp.read(1024 * 1024)
-            if not chunk:
-                break
+    with urllib.request.urlopen(req, timeout=300) as resp, open(path, "wb") as out:
+        total = 0
+        while chunk := resp.read(1024 * 1024):
+            total += len(chunk)
+            if total > MAX_BYTES:
+                raise ValueError("فایل ژ 2GB مەزنترە")
             out.write(chunk)
 
 
-async def receive_ipa_and_sign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    user = update.effective_user
-    if not await is_subscribed(user.id, context):
-        await update.message.reply_text(
-            "دڤێت د هەردوو چەنالان دا مابیی:",
-            reply_markup=join_keyboard(),
-        )
+async def sign_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    msg = update.message
+    if not await is_subscribed(update.effective_user.id, context):
+        await msg.reply_text("دڤێت د هەردوو چەنالان دا مابی:", reply_markup=join_keyboard())
         return ConversationHandler.END
+    if not has_cert(context):
+        return await next_step(update, context)
 
-    doc = update.message.document
-    text_url = (update.message.text or "").strip()
-
-    use_url = False
-    out_name = "signed_app.ipa"
-
+    doc = msg.document
+    url = (msg.text or "").strip()
     if doc:
-        if not doc.file_name.lower().endswith(".ipa"):
-            await update.message.reply_text("❌ تکایە تەنێ فایلەکێ **.ipa** فرێکە.", parse_mode="Markdown")
+        name = os.path.basename(doc.file_name or "")
+        if not name.lower().endswith(".ipa"):
+            await msg.reply_text("❌ تەنێ فایلێ .ipa فرێکە.")
             return IPA
-        if doc.file_size and doc.file_size > TELEGRAM_MAX_DOWNLOAD and not BASE_FILE_URL:
-            await update.message.reply_text(
-                "⚠️ ئەڤ فایلە ژ **20 MB** مەزنترە و تیلیگرام ڕێکا داگرتنا وێ ب ڕێکا بوتی نادەت.\n"
-                "تکایە **لینکێ ڕاستەوخۆ** یێ `.ipa` بنڤیسە.",
-                parse_mode="Markdown",
-            )
+        if doc.file_size and doc.file_size > MAX_BYTES:
+            await msg.reply_text("❌ فایل ژ 2GB مەزنترە.")
             return IPA
-        out_name = f"signed_{doc.file_name}"
-    elif is_valid_url(text_url):
-        use_url = True
-        clean_name = text_url.split("?")[0].split("/")[-1] or "app.ipa"
-        if not clean_name.lower().endswith(".ipa"):
-            clean_name = "app.ipa"
-        out_name = f"signed_{clean_name}"
+    elif re.match(r"^https?://\S+$", url):
+        name = "app.ipa"
     else:
-        await update.message.reply_text(
-            "❌ فایلەکێ `.ipa` فرێکە یان لینکەکێ دروست یێ `https://...` بنڤیسە.",
-            parse_mode="Markdown",
-        )
+        await msg.reply_text("❌ فایلێ .ipa یان لینکێ https فرێکە.")
         return IPA
 
-    status_msg = await update.message.reply_text("⏳ فایل دهێتە داگرتن و ئیمزاکرن ب `zsign`...", parse_mode="Markdown")
-
-    tmpdir = tempfile.mkdtemp(prefix="zsign_")
+    status = await msg.reply_text("⬇️ داگرتن...")
+    tmp = tempfile.mkdtemp(prefix="zsign_")
     try:
-        prov_path = os.path.join(tmpdir, "cert.mobileprovision")
-        p12_path = os.path.join(tmpdir, "cert.p12")
-        ipa_in_path = os.path.join(tmpdir, "input.ipa")
-        ipa_out_path = os.path.join(tmpdir, out_name)
+        prov = os.path.join(tmp, "cert.mobileprovision")
+        p12 = os.path.join(tmp, "cert.p12")
+        ipa_in = os.path.join(tmp, "input.ipa")
+        ipa_out = os.path.join(tmp, f"signed_{name}")
 
-        prov_file = await context.bot.get_file(context.user_data["mobileprov_id"])
-        p12_file = await context.bot.get_file(context.user_data["p12_id"])
-        await prov_file.download_to_drive(prov_path)
-        await p12_file.download_to_drive(p12_path)
+        for file_id, path in ((context.user_data["prov_id"], prov), (context.user_data["p12_id"], p12)):
+            f = await context.bot.get_file(file_id)
+            await f.download_to_drive(path)
 
-        if use_url:
-            await status_msg.edit_text("⬇️ داگرتنا فایلێ گران ژ لینکێ...")
-            download_url_to_file(text_url, ipa_in_path)
+        if doc:
+            source = await mt.get_messages(None, ids=msg.message_id)
+            await mt.download_media(source, file=ipa_in)
         else:
-            ipa_file = await doc.get_file()
-            await ipa_file.download_to_drive(ipa_in_path)
+            await asyncio.to_thread(download_url, url, ipa_in)
 
-        await status_msg.edit_text("✍️ ئیمزاکرن ب `zsign`...", parse_mode="Markdown")
-        password = context.user_data["password"]
-        cmd = [
-            "zsign",
-            "-k", p12_path,
-            "-p", password,
-            "-m", prov_path,
-            "-o", ipa_out_path,
-            ipa_in_path,
-        ]
+        await status.edit_text("✍️ ئیمزاکرن...")
+        proc = await asyncio.create_subprocess_exec(
+            "zsign", "-k", p12, "-p", context.user_data["password"], "-m", prov,
+            "-o", ipa_out, ipa_in,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            output, _ = await asyncio.wait_for(proc.communicate(), timeout=1800)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-        if os.path.exists(ipa_in_path):
-            os.remove(ipa_in_path)
+        if proc.returncode != 0 or not os.path.exists(ipa_out):
+            tail = output.decode(errors="replace")[-600:]
+            await status.edit_text(f"❌ ئیمزا نەبوو:\n{tail}\n\nبۆ گوهۆڕینا سێرتیفیکەتی: /newcert")
+            return IPA
 
-        if proc.returncode != 0 or not os.path.exists(ipa_out_path):
-            err_tail = (proc.stderr or proc.stdout or "Unknown error")[-600:]
-            await status_msg.edit_text(f"❌ Sign نەبوو:\n`{err_tail}`", parse_mode="Markdown")
-            return ConversationHandler.END
+        os.remove(ipa_in)
+        if os.path.getsize(ipa_out) > MAX_BYTES:
+            await status.edit_text("❌ فایلێ ئیمزاکری ژ 2GB مەزنترە.")
+            return IPA
 
-        out_size = os.path.getsize(ipa_out_path)
-        if out_size > MAX_SEND_BYTES and not BASE_URL:
-            size_mb = out_size / (1024 * 1024)
-            await status_msg.edit_text(
-                f"✅ فایل ئیمزا بوو ({size_mb:.1f} MB)، بەلێ سنوورێ فرێکرنا بوتی {MAX_SEND_BYTES // (1024*1024)} MB یە.\n"
-                "بۆ فرێکرنا یاریێن گرانتر دڤێت **Local Bot API Server** یان **Uploadـکرنا دەرەکی** چالاک بکەی."
-            )
-            return ConversationHandler.END
-
-        await status_msg.edit_text("📤 دهێتە فرێکرن...")
-        with open(ipa_out_path, "rb") as f:
-            await update.message.reply_document(
-                document=f,
-                filename=out_name,
-                caption="✅ ب سەرکەفتی ئیمزا بوو! بۆ دەستپێکرنا جارەکا دی `/start` بنێرە.",
-            )
-        await status_msg.delete()
-
+        await status.edit_text("📤 فرێکرن...")
+        await mt.send_file(update.effective_chat.id, ipa_out, force_document=True, caption="✅ ئیمزا بوو.")
+        await status.delete()
     except Exception as e:
-        await status_msg.edit_text(f"❌ هەڵە چێبوو: `{str(e)[:400]}`", parse_mode="Markdown")
+        logging.exception("Signing failed")
+        await status.edit_text(f"❌ هەڵە: {str(e)[:300]}")
     finally:
-        context.user_data.clear()
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-    return ConversationHandler.END
+        shutil.rmtree(tmp, ignore_errors=True)
+    return IPA
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.clear()
-    await update.message.reply_text("هاتە هەلوەشاندن. بۆ دەستپێکرنێ `/start` بنێرە.", parse_mode="Markdown")
+    await update.message.reply_text("هاتە هەلوەشاندن. /start")
     return ConversationHandler.END
 
 
-def main() -> None:
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is not set in environment variables.")
+async def post_init(app: Application):
+    global mt
+    mt = TelegramClient(MemorySession(), int(API_ID), API_HASH, receive_updates=False)
+    await mt.start(bot_token=BOT_TOKEN)
 
-    builder = Application.builder().token(BOT_TOKEN)
-    if BASE_URL:
-        builder = builder.base_url(BASE_URL)
-    if BASE_FILE_URL:
-        builder = builder.base_file_url(BASE_FILE_URL)
+
+async def post_shutdown(app: Application):
+    await mt.disconnect()
+
+
+def main():
+    if not (BOT_TOKEN and API_ID and API_HASH):
+        raise RuntimeError("Set BOT_TOKEN, API_ID and API_HASH")
 
     app = (
-        builder.read_timeout(600)
-        .write_timeout(600)
-        .connect_timeout(120)
+        Application.builder()
+        .token(BOT_TOKEN)
+        .persistence(PicklePersistence(os.path.join(DATA_DIR, "bot_data.pickle")))
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
-
-    conv = ConversationHandler(
-        entry_points=[CommandHandler("start", start)],
+    text = filters.TEXT & ~filters.COMMAND
+    link = filters.Regex(r"^https?://\S+$")
+    app.add_handler(ConversationHandler(
+        entry_points=[
+            CommandHandler("start", start),
+            CommandHandler("newcert", new_cert),
+            CallbackQueryHandler(check_join, pattern="^check_join$"),
+            MessageHandler(filters.Document.FileExtension("ipa") | link, sign_ipa, block=False),
+        ],
         states={
-            MOBILEPROV: [MessageHandler(filters.Document.ALL, receive_mobileprov)],
+            MOBILEPROV: [MessageHandler(filters.Document.ALL, receive_prov)],
             P12: [MessageHandler(filters.Document.ALL, receive_p12)],
-            PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_password)],
-            IPA: [
-                MessageHandler(
-                    filters.Document.ALL | (filters.TEXT & ~filters.COMMAND),
-                    receive_ipa_and_sign,
-                )
-            ],
+            PASSWORD: [MessageHandler(text, receive_password)],
+            IPA: [MessageHandler(filters.Document.ALL | text, sign_ipa, block=False)],
         },
-        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start)],
-    )
-
-    app.add_handler(CallbackQueryHandler(check_join_callback, pattern="^check_join$"))
-    app.add_handler(conv)
-
-    logging.info("Bot is running...")
-    app.run_polling(drop_pending_updates=True)
+        fallbacks=[CommandHandler("cancel", cancel)],
+        allow_reentry=True,
+    ))
+    app.run_polling()
 
 
 if __name__ == "__main__":
