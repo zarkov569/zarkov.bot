@@ -15,6 +15,7 @@ from urllib.parse import quote
 from aiohttp import web
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -41,6 +42,12 @@ PORT = int(os.getenv("PORT", "8080"))
 PUBLIC_DIR = os.path.join(tempfile.gettempdir(), "public")
 LINK_TTL = 3600  # seconds
 REQUIRED_CHANNELS = ["@zarkov_exe3", "@Zarkov_exe"]
+
+ADMIN_IDS = {
+    int(x.strip())
+    for x in os.getenv("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
+}
 
 MOBILEPROV, P12, PASSWORD, IPA = range(4)
 
@@ -184,6 +191,20 @@ def has_cert(context) -> bool:
     return all(k in context.user_data for k in ("prov_id", "p12_id", "password"))
 
 
+def register_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat or chat.type != "private":
+        return
+    users = context.bot_data.setdefault("users", set())
+    users.add(user.id)
+
+
+def is_admin(update: Update) -> bool:
+    user = update.effective_user
+    return bool(user and user.id in ADMIN_IDS)
+
+
 async def is_subscribed(user_id, context) -> bool:
     for ch in REQUIRED_CHANNELS:
         try:
@@ -232,6 +253,7 @@ async def send_menu(chat, context) -> int:
 
 
 async def next_step(update, context) -> int:
+    register_user(update, context)
     chat = update.effective_chat
     if not await is_subscribed(update.effective_user.id, context):
         await chat.send_message("دڤێت ئێکەمجار جۆینی هەردوو چەنالان ببی:", reply_markup=join_keyboard())
@@ -241,6 +263,61 @@ async def next_step(update, context) -> int:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return await next_step(update, context)
+
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    register_user(update, context)
+    if not is_admin(update):
+        await update.message.reply_text("⛔ ئەڤ فەرمانە بتنێ بۆ ئەدمینی یە.")
+        return
+    users = context.bot_data.get("users", set())
+    await update.message.reply_text(f"📊 کۆی بەکارهێنەرێن تۆمارکری: <b>{len(users)}</b>", parse_mode="HTML")
+
+
+async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    register_user(update, context)
+    msg = update.message
+    if not is_admin(update):
+        await msg.reply_text("⛔ ئەڤ فەرمانە بتنێ بۆ ئەدمینی یە.")
+        return
+
+    users = list(context.bot_data.get("users", set()))
+    if not users:
+        await msg.reply_text("📭 هیچ بەکارهێنەرەک د لیستەیێ دا نینە.")
+        return
+
+    reply = msg.reply_to_message
+    text = " ".join(context.args).strip() if context.args else ""
+
+    if not reply and not text:
+        await msg.reply_text(
+            "⚠️ شێوازێ بکارئینانێ:\n"
+            "• <code>/broadcast نامەیا تە</code>\n"
+            "• یان Reply ل سەر وێنە/فایل/نامەیەکێ بکە و بنڤیسە <code>/broadcast</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    status = await msg.reply_text(f"📣 دەستپێکر بۆ {len(users)} بەکارهێنەران...")
+    sent, failed = 0, 0
+
+    for uid in users:
+        try:
+            if reply:
+                await reply.copy(chat_id=uid, caption=text or reply.caption)
+            else:
+                await context.bot.send_message(chat_id=uid, text=text)
+            sent += 1
+            await asyncio.sleep(0.05)
+        except TelegramError:
+            failed += 1
+
+    await status.edit_text(
+        f"✅ Broadcast تەمام بوو:\n"
+        f"• گەهشت: <b>{sent}</b>\n"
+        f"• نەگەهشت (Block/Inactive): <b>{failed}</b>",
+        parse_mode="HTML",
+    )
 
 
 async def check_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -265,6 +342,7 @@ async def do_sign_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def receive_prov(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    register_user(update, context)
     doc = update.message.document
     if not (doc.file_name or "").lower().endswith(".mobileprovision"):
         await update.message.reply_text("❌ تەنێ فایلێ .mobileprovision فرێکە.")
@@ -275,6 +353,7 @@ async def receive_prov(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
 
 async def receive_p12(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    register_user(update, context)
     doc = update.message.document
     if not (doc.file_name or "").lower().endswith(".p12"):
         await update.message.reply_text("❌ تەنێ فایلێ .p12 فرێکە.")
@@ -285,6 +364,7 @@ async def receive_p12(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
 
 
 async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    register_user(update, context)
     context.user_data["password"] = update.message.text.strip()
     try:
         await update.message.delete()
@@ -307,6 +387,7 @@ def download_url(url, path):
 
 
 async def sign_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    register_user(update, context)
     msg = update.message
     if not await is_subscribed(update.effective_user.id, context):
         await msg.reply_text("دڤێت د هەردوو چەنالان دا مابی:", reply_markup=join_keyboard())
@@ -422,6 +503,9 @@ def main():
         .post_shutdown(post_shutdown)
         .build()
     )
+    app.add_handler(CommandHandler("broadcast", broadcast))
+    app.add_handler(CommandHandler("stats", stats))
+
     text = filters.TEXT & ~filters.COMMAND
     link = filters.Regex(r"^https?://\S+$")
     app.add_handler(ConversationHandler(
