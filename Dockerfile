@@ -15,9 +15,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN git clone --depth 1 https://github.com/zhlynn/zsign.git /tmp/zsign \
     && cd /tmp/zsign \
-    && (cmake . && make -j"$(nproc)" || g++ -O3 -std=c++11 $(find . -name '*.cpp') -I. -Isrc -Icommon -lcrypto -lz -lpthread -o /usr/local/bin/zsign) \
-    && if [ -f /tmp/zsign/zsign ]; then cp /tmp/zsign/zsign /usr/local/bin/zsign; fi \
-    && if [ -f /tmp/zsign/bin/zsign ]; then cp /tmp/zsign/bin/zsign /usr/local/bin/zsign; fi \
+    && rm -rf build/windows \
+    && if [ -f CMakeLists.txt ]; then \
+         cmake -B build && cmake --build build -j"$(nproc)" && cp build/zsign /usr/local/bin/zsign; \
+       else \
+         SRCS=$(find . -path './build' -prune -o -name '*.cpp' -print) && \
+         g++ -O3 -std=c++11 $SRCS -I. -Isrc -Icommon -lcrypto -lz -lpthread -o /usr/local/bin/zsign; \
+       fi \
     && chmod +x /usr/local/bin/zsign \
     && rm -rf /tmp/zsign
 
