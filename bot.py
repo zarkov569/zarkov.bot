@@ -137,6 +137,10 @@ async def is_subscribed(user_id, context) -> bool:
     return True
 
 
+CHANNEL_URL = "https://t.me/zarkov_exe3"
+SITE_URL = "https://zarkov569.github.io"
+
+
 def join_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("جۆین @zarkov_exe3", url="https://t.me/zarkov_exe3")],
@@ -145,19 +149,35 @@ def join_keyboard():
     ])
 
 
+def menu_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✍️ ئیمزاکرنا فایلی", callback_data="do_sign")],
+        [InlineKeyboardButton("🔄 گۆڕینا سێرتیفیکەتی", callback_data="newcert")],
+        [InlineKeyboardButton("📢 چەنالێ مە", url=CHANNEL_URL)],
+        [InlineKeyboardButton("🌐 سایتێ فایلان", url=SITE_URL)],
+    ])
+
+
+async def send_menu(chat, context) -> int:
+    if has_cert(context):
+        await chat.send_message("✅ سێرتیفیکەتێ تە هەلگرتییە.", reply_markup=menu_keyboard())
+        return IPA
+    await chat.send_message(
+        "👋 خێر بێی! هەنگاڤا 1/4: فایلێ .mobileprovision فرێکە.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📢 چەنالێ مە", url=CHANNEL_URL)],
+            [InlineKeyboardButton("🌐 سایتێ فایلان", url=SITE_URL)],
+        ]),
+    )
+    return MOBILEPROV
+
+
 async def next_step(update, context) -> int:
     chat = update.effective_chat
     if not await is_subscribed(update.effective_user.id, context):
         await chat.send_message("دڤێت ئێکەمجار جۆینی هەردوو چەنالان ببی:", reply_markup=join_keyboard())
         return ConversationHandler.END
-    if has_cert(context):
-        await chat.send_message(
-            "✅ سێرتیفیکەتێ تە هەلگرتییە. فایلێ .ipa یان لینکێ وی فرێکە.\n"
-            "بۆ گوهۆڕینا سێرتیفیکەتی: /newcert"
-        )
-        return IPA
-    await chat.send_message("هەنگاڤا 1/4: فایلێ .mobileprovision فرێکە.")
-    return MOBILEPROV
+    return await send_menu(chat, context)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -170,8 +190,19 @@ async def check_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 
 async def new_cert(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if update.callback_query:
+        await update.callback_query.answer()
     context.user_data.clear()
     return await next_step(update, context)
+
+
+async def do_sign_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    if not has_cert(context):
+        return await next_step(update, context)
+    await query.edit_message_text("📎 فایلێ .ipa یان لینکێ وی فرێکە.")
+    return IPA
 
 
 async def receive_prov(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -284,7 +315,11 @@ async def sign_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         page_url = publish(ipa_out)
         await status.edit_text(
             "✅ ئیمزا بوو. دوگمەیێ داگرە و ل Safari ڤەکە (بۆ 1 دەمژمێر کار دکەت).",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📲 Install", url=page_url)]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📲 Install", url=page_url)],
+                [InlineKeyboardButton("✍️ ئیمزاکرنا فایلەکێ دی", callback_data="do_sign")],
+                [InlineKeyboardButton("📢 چەنالێ مە", url=CHANNEL_URL)],
+            ]),
         )
     except Exception as e:
         logging.exception("Signing failed")
@@ -335,6 +370,8 @@ def main():
             CommandHandler("start", start),
             CommandHandler("newcert", new_cert),
             CallbackQueryHandler(check_join, pattern="^check_join$"),
+            CallbackQueryHandler(new_cert, pattern="^newcert$"),
+            CallbackQueryHandler(do_sign_button, pattern="^do_sign$"),
             MessageHandler(filters.Document.FileExtension("ipa") | link, sign_ipa, block=False),
         ],
         states={
