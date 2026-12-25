@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import plistlib
@@ -46,6 +47,44 @@ MOBILEPROV, P12, PASSWORD, IPA = range(4)
 mt: TelegramClient
 
 
+PAGE = """<!doctype html>
+<html lang="ku" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Zarkov • __TITLE__</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;
+font-family:-apple-system,system-ui,sans-serif;color:#fff;
+background:radial-gradient(circle at 15% 15%,#7c3aed 0,transparent 45%),
+radial-gradient(circle at 85% 85%,#0ea5e9 0,transparent 45%),#0b0b1a}
+.card{width:100%;max-width:380px;text-align:center;padding:36px 26px;border-radius:28px;
+background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);
+-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);box-shadow:0 24px 60px rgba(0,0,0,.45)}
+.icon{width:96px;height:96px;margin:0 auto 18px;border-radius:24px;display:flex;align-items:center;
+justify-content:center;font-size:48px;font-weight:800;background:linear-gradient(135deg,#8b5cf6,#06b6d4)}
+h1{font-size:24px;overflow-wrap:anywhere}
+p{opacity:.7;margin:8px 0 26px}
+a{display:block;padding:15px;margin-top:12px;border-radius:16px;text-decoration:none;color:#fff;font-size:18px;font-weight:700}
+.install{background:linear-gradient(90deg,#8b5cf6,#06b6d4)}
+.channel{background:rgba(255,255,255,.12)}
+small{display:block;margin-top:20px;opacity:.55;line-height:1.7}
+</style>
+</head>
+<body>
+<main class="card">
+<div class="icon">Z</div>
+<h1>__TITLE__</h1>
+<p>وەشان __VERSION__</p>
+<a class="install" href="__LINK__">📲 دامەزراندن</a>
+<a class="channel" href="https://t.me/zarkov_exe3">📢 چەنالێ مە @zarkov_exe3</a>
+<small>لاپەڕێ د Safari دا ڤەکە. ئەڤ لینکە بۆ 1 دەمژمێر کار دکەت.</small>
+</main>
+</body>
+</html>"""
+
+
 def app_info(ipa):
     with zipfile.ZipFile(ipa) as z:
         entry = next(n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
@@ -73,10 +112,10 @@ def publish(ipa):
     with open(os.path.join(folder, "manifest.plist"), "wb") as f:
         plistlib.dump(manifest, f)
     link = "itms-services://?action=download-manifest&url=" + quote(f"{base}/manifest.plist", safe="")
-    page = ('<!doctype html><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<p style="text-align:center;margin-top:40vh"><a style="font-size:2em" href="{link}">Install</a></p>')
-    with open(os.path.join(folder, "index.html"), "w") as f:
+    page = (PAGE.replace("__TITLE__", html.escape(str(meta["title"])))
+            .replace("__VERSION__", html.escape(meta["bundle-version"]))
+            .replace("__LINK__", link))
+    with open(os.path.join(folder, "index.html"), "w", encoding="utf-8") as f:
         f.write(page)
     asyncio.get_running_loop().call_later(LINK_TTL, shutil.rmtree, folder, True)
     return f"{base}/index.html"
