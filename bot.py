@@ -1,10 +1,16 @@
 import asyncio
 import logging
 import os
+import plistlib
 import re
+import secrets
 import shutil
 import tempfile
+import zipfile
 import urllib.request
+from urllib.parse import quote
+
+from aiohttp import web
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -28,12 +34,52 @@ API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
 DATA_DIR = os.getenv("DATA_DIR", "/data" if os.path.isdir("/data") else ".")
 MAX_BYTES = 2000 * 1024 * 1024  # Telegram bot limit over MTProto
+DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+PORT = int(os.getenv("PORT", "8080"))
+PUBLIC_DIR = os.path.join(tempfile.gettempdir(), "public")
+LINK_TTL = 3600  # seconds
 REQUIRED_CHANNELS = ["@zarkov_exe3", "@Zarkov_exe"]
 
 MOBILEPROV, P12, PASSWORD, IPA = range(4)
 
 # Used only to transfer large files; updates are handled by python-telegram-bot
 mt: TelegramClient
+
+
+def app_info(ipa):
+    with zipfile.ZipFile(ipa) as z:
+        entry = next(n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+        info = plistlib.loads(z.read(entry))
+    return {
+        "bundle-identifier": info["CFBundleIdentifier"],
+        "bundle-version": str(info.get("CFBundleShortVersionString", "1.0")),
+        "kind": "software",
+        "title": info.get("CFBundleDisplayName") or info.get("CFBundleName") or "App",
+    }
+
+
+def publish(ipa):
+    """Move the signed IPA to the web folder and return the install page URL."""
+    meta = app_info(ipa)
+    token = secrets.token_urlsafe(16)
+    folder = os.path.join(PUBLIC_DIR, token)
+    os.makedirs(folder)
+    shutil.move(ipa, os.path.join(folder, "app.ipa"))
+    base = f"https://{DOMAIN}/f/{token}"
+    manifest = {"items": [{
+        "assets": [{"kind": "software-package", "url": f"{base}/app.ipa"}],
+        "metadata": meta,
+    }]}
+    with open(os.path.join(folder, "manifest.plist"), "wb") as f:
+        plistlib.dump(manifest, f)
+    link = "itms-services://?action=download-manifest&url=" + quote(f"{base}/manifest.plist", safe="")
+    page = ('<!doctype html><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<p style="text-align:center;margin-top:40vh"><a style="font-size:2em" href="{link}">Install</a></p>')
+    with open(os.path.join(folder, "index.html"), "w") as f:
+        f.write(page)
+    asyncio.get_running_loop().call_later(LINK_TTL, shutil.rmtree, folder, True)
+    return f"{base}/index.html"
 
 
 def has_cert(context) -> bool:
@@ -196,9 +242,11 @@ async def sign_ipa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
             await status.edit_text("❌ فایلێ ئیمزاکری ژ 2GB مەزنترە.")
             return IPA
 
-        await status.edit_text("📤 فرێکرن...")
-        await mt.send_file(update.effective_chat.id, ipa_out, force_document=True, caption="✅ ئیمزا بوو.")
-        await status.delete()
+        page_url = publish(ipa_out)
+        await status.edit_text(
+            "✅ ئیمزا بوو. دوگمەیێ داگرە و ل Safari ڤەکە (بۆ 1 دەمژمێر کار دکەت).",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📲 Install", url=page_url)]]),
+        )
     except Exception as e:
         logging.exception("Signing failed")
         await status.edit_text(f"❌ هەڵە: {str(e)[:300]}")
@@ -217,14 +265,21 @@ async def post_init(app: Application):
     mt = TelegramClient(MemorySession(), int(API_ID), API_HASH, receive_updates=False)
     await mt.start(bot_token=BOT_TOKEN)
 
+    os.makedirs(PUBLIC_DIR, exist_ok=True)
+    server = web.Application()
+    server.router.add_static("/f/", PUBLIC_DIR)
+    runner = web.AppRunner(server, access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+
 
 async def post_shutdown(app: Application):
     await mt.disconnect()
 
 
 def main():
-    if not (BOT_TOKEN and API_ID and API_HASH):
-        raise RuntimeError("Set BOT_TOKEN, API_ID and API_HASH")
+    if not (BOT_TOKEN and API_ID and API_HASH and DOMAIN):
+        raise RuntimeError("Set BOT_TOKEN, API_ID, API_HASH and generate a Railway domain")
 
     app = (
         Application.builder()
